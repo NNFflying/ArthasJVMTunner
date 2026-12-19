@@ -1,7 +1,7 @@
 {
   "name": "jvm-tuner",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.9",
   "type": "module",
   "description": "JVM Tuner - real-time JVM monitoring and GC/heap tuning advisor",
   "scripts": {

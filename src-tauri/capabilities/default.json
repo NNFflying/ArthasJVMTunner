@@ -3,9 +3,12 @@
   "identifier": "default",
   "description": "Default capability for the main JVM Tuner window",
   "windows": [
-    "main"
+    "main",
+    "overlay"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging"
   ]
 }

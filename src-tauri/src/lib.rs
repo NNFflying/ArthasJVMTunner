@@ -1305,6 +1305,90 @@ async fn shutdown_app(app: tauri::AppHandle, base_url: Option<String>) -> Result
     Ok(())
 }
 
+// ---------- JVM Tuner: transparent always-on-top overlay window ----------
+
+const OVERLAY_WIDTH: f64 = 360.0;
+
+#[tauri::command]
+async fn open_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "overlay",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("JVM Tuner 悬浮窗")
+    .inner_size(OVERLAY_WIDTH, 240.0)
+    .min_inner_size(220.0, 80.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("创建悬浮窗失败：{e}"))?;
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let y = (size.height as f64 / scale) - 240.0 - 96.0;
+        let _ = window.set_position(tauri::LogicalPosition::new(24.0, y.max(24.0)));
+    }
+    let _ = window.show();
+    Ok(())
+}
+
+#[tauri::command]
+fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_overlay_click_through(app: tauri::AppHandle, ignore: bool) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overlay") {
+        window
+            .set_ignore_cursor_events(ignore)
+            .map_err(|e| format!("设置鼠标穿透失败：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_overlay_drag(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overlay") {
+        window
+            .start_dragging()
+            .map_err(|e| format!("拖动悬浮窗失败：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_overlay(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let clamped = height.clamp(80.0, 1200.0);
+        let width = window
+            .inner_size()
+            .ok()
+            .map(|size| size.width as f64 / window.scale_factor().unwrap_or(1.0))
+            .filter(|w| *w >= 220.0)
+            .unwrap_or(OVERLAY_WIDTH);
+        window
+            .set_size(tauri::LogicalSize::new(width, clamped))
+            .map_err(|e| format!("调整悬浮窗大小失败：{e}"))?;
+    }
+    Ok(())
+}
+
 // ---------- JVM Tuner: AI 分析代理（OpenAI 兼容 /chat/completions 与 Anthropic Messages /v1/messages） ----------
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1897,6 +1981,11 @@ pub fn run() {
             attach_jvm,
             detach_jvm,
             shutdown_app,
+            open_overlay_window,
+            close_overlay_window,
+            set_overlay_click_through,
+            start_overlay_drag,
+            resize_overlay,
             ai_chat,
             save_report
         ])
@@ -1906,6 +1995,11 @@ pub fn run() {
                 stop_managed(attach.inner());
                 let contexts = window.app_handle().state::<AiContextStore>();
                 contexts.inner().reset_all();
+                if window.label() == "main" {
+                    if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
+                        let _ = overlay.close();
+                    }
+                }
             }
         })
         .build(tauri::generate_context!())

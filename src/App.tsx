@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
   Download,
+  LayoutPanelTop,
   Pause,
   Play,
   RefreshCw,
@@ -14,6 +16,7 @@ import {
   Sun
 } from 'lucide-react';
 import TimeChart, { type ChartSeries } from './components/TimeChart';
+import { PoolsPanel } from './components/PoolsPanel';
 import JvmPicker from './components/JvmPicker';
 import AiSettings from './components/AiSettings';
 import { AdviceCard, RecommendationCard } from './components/RecommendationCard';
@@ -34,13 +37,27 @@ import {
   buildGcMarkers,
   buildGcRateSeries,
   buildPoolSeries,
-  classifyPool,
   visibleSamples
 } from './lib/metrics';
-import { parseDashboardEvent, parseJvmInfo, parseVmOptions, vmOptionMap, type DashboardSample, type JvmInfo, type MemoryPool } from './lib/parse';
+import { parseDashboardEvent, parseJvmInfo, parseVmOptions, vmOptionMap, type DashboardSample, type JvmInfo } from './lib/parse';
 import { buildRecommendations } from './lib/rules';
 import { buildDeltaDigestMarkdown, buildDigestMarkdown, buildReportMarkdown } from './lib/digest';
 import { TrendArchive } from './lib/trend';
+import {
+  OVERLAY_CLICK_THROUGH_CHANGED_EVENT,
+  OVERLAY_CLICK_THROUGH_EVENT,
+  OVERLAY_CLOSED_EVENT,
+  OVERLAY_DATA_EVENT,
+  OVERLAY_READY_EVENT,
+  OVERLAY_SECTION_DEFS,
+  closeOverlayWindow,
+  loadOverlaySections,
+  openOverlayWindow,
+  saveOverlaySections,
+  setOverlayClickThrough,
+  type OverlayDataPayload,
+  type OverlaySectionKey
+} from './lib/overlay';
 import {
   AI_EXTRA_PRESETS,
   AI_SYSTEM_PROMPT,
@@ -61,7 +78,6 @@ import {
   formatMiB,
   formatMs,
   formatPercent,
-  prettyPoolName,
   shortProcessName,
   uniqueCollectorNames
 } from './lib/format';
@@ -138,60 +154,6 @@ function copyWithFallback(text: string): boolean {
   }
 }
 
-function poolDisplayRank(name: string): number {
-  const role = classifyPool(name);
-  if (role === 'eden') return 0;
-  if (role === 'survivor') return 1;
-  if (role === 'old') return 2;
-  return 3;
-}
-
-function survivorOrdinal(name: string): number {
-  const match = name.match(/(\d+)\s*$/);
-  return match ? Number(match[1]) : 0;
-}
-
-function sortPoolsForDisplay(pools: MemoryPool[]): MemoryPool[] {
-  return [...pools].sort((a, b) => {
-    const rankDiff = poolDisplayRank(a.name) - poolDisplayRank(b.name);
-    if (rankDiff !== 0) return rankDiff;
-    if (classifyPool(a.name) === 'survivor' && classifyPool(b.name) === 'survivor') {
-      return survivorOrdinal(a.name) - survivorOrdinal(b.name);
-    }
-    return 0;
-  });
-}
-
-function PoolsPanel({ title, pools }: { title: string; pools: MemoryPool[] }) {
-  const orderedPools = useMemo(() => sortPoolsForDisplay(pools), [pools]);
-  return (
-    <div className="panel pools-panel">
-      <h3>{title}</h3>
-      {orderedPools.length === 0 ? (
-        <div className="dim">当前 JVM 未返回该区域的内存池。</div>
-      ) : (
-        orderedPools.map((pool) => {
-          const denom = pool.max ?? pool.total;
-          const ratio = denom > 0 ? pool.used / denom : 0;
-          return (
-            <div key={pool.name} className="pool-row">
-              <div className="pool-row-head">
-                <span className="pool-name" title={pool.name}>{prettyPoolName(pool.name)}</span>
-                <span className="pool-val mono">
-                  {formatMiB(pool.used)} / {pool.max != null ? formatMiB(pool.max) : formatMiB(pool.total)}
-                </span>
-              </div>
-              <div className="bar">
-                <div className={'bar-fill' + (ratio >= 0.9 ? ' is-crit' : ratio >= 0.75 ? ' is-warn' : '')} style={{ width: Math.min(100, ratio * 100) + '%' }} />
-              </div>
-            </div>
-          );
-        })
-      )}
-    </div>
-  );
-}
-
 export default function App() {
   const [connection, setConnection] = useState<Connection | null>(null);
   const [samples, setSamples] = useState<DashboardSample[]>([]);
@@ -215,6 +177,9 @@ export default function App() {
   const [digestText, setDigestText] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => initialTheme());
+  const [overlaySections, setOverlaySections] = useState<OverlaySectionKey[]>(() => loadOverlaySections());
+  const [overlayMenuOpen, setOverlayMenuOpen] = useState(false);
+  const [overlayClickThrough, setOverlayClickThroughState] = useState(false);
 
   const sampleIdRef = useRef(0);
   const toastTimer = useRef<number | null>(null);
@@ -223,6 +188,7 @@ export default function App() {
   /** Bounded multi-resolution trend archive for long-running sessions. */
   const trendArchiveRef = useRef<TrendArchive | null>(null);
   if (!trendArchiveRef.current) trendArchiveRef.current = new TrendArchive();
+  const overlayEmitterRef = useRef<() => void>(() => undefined);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -250,6 +216,10 @@ export default function App() {
     saveExtraPrompt(extraPrompt);
   }, [extraPrompt]);
 
+  useEffect(() => {
+    saveOverlaySections(overlaySections);
+  }, [overlaySections]);
+
   const toggleExtraPhrase = useCallback((phrase: string) => {
     setExtraPrompt((prev) => {
       const parts = prev.split(/[；;]/).map((p) => p.trim()).filter(Boolean);
@@ -257,6 +227,51 @@ export default function App() {
       return [...parts, phrase].join('；');
     });
   }, []);
+
+  const toggleOverlaySection = useCallback((key: OverlaySectionKey) => {
+    setOverlaySections((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return OVERLAY_SECTION_DEFS.map((s) => s.key).filter((k) => next.has(k));
+    });
+  }, []);
+
+  const showOverlay = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      notify('悬浮窗仅桌面应用可用');
+      return;
+    }
+    try {
+      await openOverlayWindow();
+    } catch (err) {
+      notify('悬浮窗打开失败：' + errorMessage(err));
+    }
+  }, [notify]);
+
+  const closeOverlay = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await closeOverlayWindow();
+    } catch (err) {
+      notify('悬浮窗关闭失败：' + errorMessage(err));
+    }
+    setOverlayClickThroughState(false);
+  }, [notify]);
+
+  const applyOverlayClickThrough = useCallback(
+    async (next: boolean) => {
+      if (!isTauriRuntime()) return;
+      try {
+        await setOverlayClickThrough(next);
+        setOverlayClickThroughState(next);
+        await emit(OVERLAY_CLICK_THROUGH_EVENT, next);
+      } catch (err) {
+        notify('鼠标穿透设置失败：' + errorMessage(err));
+      }
+    },
+    [notify]
+  );
 
   const copyText = useCallback(
     (text: string) => {
@@ -473,6 +488,68 @@ export default function App() {
     return { pid: connection.pid, name: connection.name, baseUrl: connection.baseUrl };
   }, [connection]);
 
+  const emitOverlayData = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    const payload: OverlayDataPayload = {
+      connected: !!connection && !!latest,
+      targetName: connection?.name ?? '',
+      targetPid: connection?.pid ?? null,
+      sections: overlaySections,
+      heapTrend: {
+        timestamps: poolSeries.timestamps,
+        series: heapChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed })),
+        markers: gcMarkers
+      },
+      heapPools: latest?.heapPools ?? [],
+      generations: {
+        timestamps: poolSeries.timestamps,
+        series: poolChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
+      },
+      nonheapPools: latest?.nonheapPools ?? [],
+      gcRate: {
+        timestamps: gcRates.timestamps,
+        series: gcChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
+      }
+    };
+    void emit(OVERLAY_DATA_EVENT, payload).catch(() => undefined);
+  }, [connection, latest, overlaySections, poolSeries, heapChartSeries, gcMarkers, poolChartSeries, gcChartSeries, gcRates]);
+
+  useEffect(() => {
+    overlayEmitterRef.current = emitOverlayData;
+    emitOverlayData();
+  }, [emitOverlayData]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+    const setup = async () => {
+      try {
+        const offReady = await listen(OVERLAY_READY_EVENT, () => overlayEmitterRef.current());
+        const offThrough = await listen<boolean>(OVERLAY_CLICK_THROUGH_CHANGED_EVENT, (event) => {
+          if (!disposed) setOverlayClickThroughState(event.payload);
+        });
+        const offClosed = await listen(OVERLAY_CLOSED_EVENT, () => {
+          if (!disposed) setOverlayClickThroughState(false);
+        });
+        if (disposed) {
+          offReady();
+          offThrough();
+          offClosed();
+          return;
+        }
+        unlisteners.push(offReady, offThrough, offClosed);
+      } catch {
+        // ignore event listener failures
+      }
+    };
+    void setup();
+    return () => {
+      disposed = true;
+      for (const off of unlisteners) off();
+    };
+  }, []);
+
   const buildDigestNow = useCallback(() => {
     if (!targetInfo) return '';
     const trend = trendArchiveRef.current?.snapshot();
@@ -669,6 +746,59 @@ export default function App() {
             {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
             {theme === 'light' ? '深色' : '浅色'}
           </button>
+          <div className="overlay-control">
+            <button
+              type="button"
+              className={'btn btn-sm' + (overlayMenuOpen ? ' is-active' : '')}
+              onClick={() => {
+                const next = !overlayMenuOpen;
+                setOverlayMenuOpen(next);
+                if (next) void showOverlay();
+              }}
+              aria-expanded={overlayMenuOpen}
+            >
+              <LayoutPanelTop size={14} /> 悬浮窗
+            </button>
+            {overlayMenuOpen ? (
+              <div className="overlay-menu" role="dialog" aria-label="悬浮窗展示设置">
+                <div className="overlay-menu-title">悬浮窗展示内容</div>
+                <div className="overlay-checks">
+                  {OVERLAY_SECTION_DEFS.map((section) => (
+                    <label key={section.key} className="overlay-check">
+                      <input
+                        type="checkbox"
+                        checked={overlaySections.includes(section.key)}
+                        onChange={() => toggleOverlaySection(section.key)}
+                      />
+                      <span>{section.label}</span>
+                    </label>
+                  ))}
+                </div>
+                <label className="overlay-check overlay-check-through">
+                  <input
+                    type="checkbox"
+                    checked={overlayClickThrough}
+                    onChange={(e) => void applyOverlayClickThrough(e.target.checked)}
+                  />
+                  <span>鼠标穿透（不拦截游戏点击）</span>
+                </label>
+                <div className="overlay-menu-actions">
+                  <button type="button" className="btn btn-sm" onClick={() => void showOverlay()}>置顶显示</button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      void closeOverlay();
+                      setOverlayMenuOpen(false);
+                    }}
+                  >
+                    关闭悬浮窗
+                  </button>
+                </div>
+                <div className="overlay-menu-hint">透明背景 · 始终置顶 · 悬浮窗内可按住标题拖动</div>
+              </div>
+            ) : null}
+          </div>
           <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
             <Settings size={14} /> AI 设置
           </button>
