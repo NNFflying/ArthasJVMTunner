@@ -3,6 +3,7 @@ import { emit } from '@tauri-apps/api/event';
 import type { MemoryPool } from './parse';
 
 export type OverlaySectionKey = 'heapTrend' | 'heapPools' | 'generations' | 'nonheapPools' | 'gcRate';
+export type OverlayLayout = 'merged' | 'separate';
 
 export interface OverlaySectionDef {
   key: OverlaySectionKey;
@@ -18,6 +19,7 @@ export const OVERLAY_SECTION_DEFS: OverlaySectionDef[] = [
 ];
 
 const OVERLAY_SECTIONS_KEY = 'jvm-tuner-overlay-sections';
+const OVERLAY_LAYOUT_KEY = 'jvm-tuner-overlay-layout';
 const VALID_KEYS = new Set<string>(OVERLAY_SECTION_DEFS.map((s) => s.key));
 
 export function loadOverlaySections(): OverlaySectionKey[] {
@@ -40,6 +42,22 @@ export function loadOverlaySections(): OverlaySectionKey[] {
 export function saveOverlaySections(sections: OverlaySectionKey[]): void {
   try {
     window.localStorage.setItem(OVERLAY_SECTIONS_KEY, JSON.stringify(sections));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function loadOverlayLayout(): OverlayLayout {
+  try {
+    return window.localStorage.getItem(OVERLAY_LAYOUT_KEY) === 'separate' ? 'separate' : 'merged';
+  } catch {
+    return 'merged';
+  }
+}
+
+export function saveOverlayLayout(layout: OverlayLayout): void {
+  try {
+    window.localStorage.setItem(OVERLAY_LAYOUT_KEY, layout);
   } catch {
     // ignore storage failures
   }
@@ -89,12 +107,12 @@ export const OVERLAY_CLICK_THROUGH_EVENT = 'overlay:click-through';
 export const OVERLAY_CLICK_THROUGH_CHANGED_EVENT = 'overlay:click-through-changed';
 export const OVERLAY_CLOSED_EVENT = 'overlay:closed';
 
-export async function openOverlayWindow(): Promise<void> {
-  return invoke<void>('open_overlay_window');
+export async function syncOverlayWindows(layout: OverlayLayout, sections: OverlaySectionKey[]): Promise<void> {
+  return invoke<void>('sync_overlay_windows', { layout, sections });
 }
 
-export async function closeOverlayWindow(): Promise<void> {
-  return invoke<void>('close_overlay_window');
+export async function closeOverlayWindow(label?: string): Promise<void> {
+  return invoke<void>('close_overlay_window', { label: label ?? null });
 }
 
 export async function setOverlayClickThrough(ignore: boolean): Promise<void> {
@@ -105,8 +123,8 @@ export async function startOverlayDrag(): Promise<void> {
   return invoke<void>('start_overlay_drag');
 }
 
-export async function resizeOverlay(height: number): Promise<void> {
-  return invoke<void>('resize_overlay', { height });
+export async function resizeOverlay(label: string, height: number): Promise<void> {
+  return invoke<void>('resize_overlay', { label, height });
 }
 
 export async function emitOverlayReady(): Promise<void> {

@@ -1305,26 +1305,49 @@ async fn shutdown_app(app: tauri::AppHandle, base_url: Option<String>) -> Result
     Ok(())
 }
 
-// ---------- JVM Tuner: transparent always-on-top overlay window ----------
+// ---------- JVM Tuner: transparent always-on-top overlay windows ----------
 
 const OVERLAY_WIDTH: f64 = 360.0;
+const OVERLAY_SECTIONS: [(&str, &str, f64, f64); 5] = [
+    ("heapTrend", "堆内存趋势", 380.0, 210.0),
+    ("heapPools", "堆内存池", 360.0, 160.0),
+    ("generations", "分代 / Metaspace", 380.0, 195.0),
+    ("nonheapPools", "非堆内存池", 360.0, 250.0),
+    ("gcRate", "GC 频率", 380.0, 195.0),
+];
 
-#[tauri::command]
-async fn open_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_always_on_top(true);
-        let _ = window.set_focus();
-        return Ok(());
+fn is_overlay_label(label: &str) -> bool {
+    label == "overlay" || label.starts_with("overlay-")
+}
+
+fn overlay_labels(app: &tauri::AppHandle) -> Vec<String> {
+    app.webview_windows()
+        .into_keys()
+        .filter(|label| is_overlay_label(label))
+        .collect()
+}
+
+fn close_overlay_by_label(app: &tauri::AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.close();
     }
+}
+
+fn create_overlay_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    title: &str,
+    width: f64,
+    height: f64,
+    index: usize,
+) -> Result<(), String> {
     let window = tauri::WebviewWindowBuilder::new(
-        &app,
-        "overlay",
+        app,
+        label,
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("JVM Tuner 悬浮窗")
-    .inner_size(OVERLAY_WIDTH, 240.0)
+    .title(title)
+    .inner_size(width, height)
     .min_inner_size(220.0, 80.0)
     .decorations(false)
     .transparent(true)
@@ -1332,32 +1355,94 @@ async fn open_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
     .skip_taskbar(true)
     .shadow(false)
     .resizable(true)
+    .focused(false)
     .build()
     .map_err(|e| format!("创建悬浮窗失败：{e}"))?;
     if let Ok(Some(monitor)) = app.primary_monitor() {
         let scale = monitor.scale_factor();
         let size = monitor.size();
-        let y = (size.height as f64 / scale) - 240.0 - 96.0;
-        let _ = window.set_position(tauri::LogicalPosition::new(24.0, y.max(24.0)));
+        let mon_w = size.width as f64 / scale;
+        let mon_h = size.height as f64 / scale;
+        let base_y = (mon_h - 260.0 - 96.0).max(24.0);
+        let x = (24.0 + index as f64 * 36.0).min((mon_w - width - 16.0).max(16.0));
+        let y = (base_y + index as f64 * 28.0).min((mon_h - height - 16.0).max(16.0));
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
     }
     let _ = window.show();
     Ok(())
 }
 
 #[tauri::command]
-fn close_overlay_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.close();
+async fn sync_overlay_windows(
+    app: tauri::AppHandle,
+    layout: String,
+    sections: Vec<String>,
+) -> Result<(), String> {
+    let separate = layout == "separate";
+    let mut desired: Vec<(String, String, f64, f64, usize)> = Vec::new();
+    if separate {
+        for (idx, (key, title, width, height)) in OVERLAY_SECTIONS.iter().enumerate() {
+            if sections.iter().any(|section| section == key) {
+                desired.push((
+                    format!("overlay-{key}"),
+                    format!("JVM Tuner · {title}"),
+                    *width,
+                    *height,
+                    idx,
+                ));
+            }
+        }
+    } else {
+        desired.push((
+            "overlay".to_string(),
+            "JVM Tuner 悬浮窗".to_string(),
+            OVERLAY_WIDTH,
+            240.0,
+            0,
+        ));
+    }
+    let desired_labels: Vec<String> = desired.iter().map(|item| item.0.clone()).collect();
+
+    for label in overlay_labels(&app) {
+        if !desired_labels.contains(&label) {
+            close_overlay_by_label(&app, &label);
+        }
+    }
+
+    for (label, title, width, height, idx) in &desired {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_always_on_top(true);
+        } else {
+            create_overlay_window(&app, label, title, *width, *height, *idx)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_overlay_window(app: tauri::AppHandle, label: Option<String>) -> Result<(), String> {
+    if let Some(label) = label {
+        if is_overlay_label(&label) {
+            close_overlay_by_label(&app, &label);
+        }
+    } else {
+        for label in overlay_labels(&app) {
+            close_overlay_by_label(&app, &label);
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
 fn set_overlay_click_through(app: tauri::AppHandle, ignore: bool) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("overlay") {
-        window
-            .set_ignore_cursor_events(ignore)
-            .map_err(|e| format!("设置鼠标穿透失败：{e}"))?;
+    for label in overlay_labels(&app) {
+        if let Some(window) = app.get_webview_window(&label) {
+            window
+                .set_ignore_cursor_events(ignore)
+                .map_err(|e| format!("设置鼠标穿透失败：{e}"))?;
+        }
     }
     Ok(())
 }
@@ -1373,8 +1458,11 @@ fn start_overlay_drag(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn resize_overlay(app: tauri::AppHandle, height: f64) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("overlay") {
+fn resize_overlay(app: tauri::AppHandle, label: String, height: f64) -> Result<(), String> {
+    let window = app
+        .get_webview_window(&label)
+        .or_else(|| app.get_webview_window("overlay"));
+    if let Some(window) = window {
         let clamped = height.clamp(80.0, 1200.0);
         let width = window
             .inner_size()
@@ -1981,7 +2069,7 @@ pub fn run() {
             attach_jvm,
             detach_jvm,
             shutdown_app,
-            open_overlay_window,
+            sync_overlay_windows,
             close_overlay_window,
             set_overlay_click_through,
             start_overlay_drag,
@@ -1996,8 +2084,9 @@ pub fn run() {
                 let contexts = window.app_handle().state::<AiContextStore>();
                 contexts.inner().reset_all();
                 if window.label() == "main" {
-                    if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
-                        let _ = overlay.close();
+                    let handle = window.app_handle();
+                    for label in overlay_labels(handle) {
+                        close_overlay_by_label(handle, &label);
                     }
                 }
             }

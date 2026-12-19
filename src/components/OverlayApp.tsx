@@ -17,7 +17,8 @@ import {
   emitOverlayReady,
   resizeOverlay,
   setOverlayClickThrough,
-  type OverlayDataPayload
+  type OverlayDataPayload,
+  type OverlaySectionKey
 } from '../lib/overlay';
 
 type ResizeDirection = 'North' | 'South' | 'East' | 'West' | 'NorthEast' | 'NorthWest' | 'SouthEast' | 'SouthWest';
@@ -72,7 +73,10 @@ function OverlayPools({ pools }: { pools: MemoryPool[] }) {
 const formatMiBValue = (v: number) => (v >= 1024 ? (v / 1024).toFixed(1) + 'G' : Math.round(v) + 'M');
 const formatRateValue = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
 
-export default function OverlayApp() {
+export default function OverlayApp({ windowLabel }: { windowLabel: string }) {
+  const separateSection: OverlaySectionKey | null = windowLabel.startsWith('overlay-')
+    ? (windowLabel.slice('overlay-'.length) as OverlaySectionKey)
+    : null;
   const [payload, setPayload] = useState<OverlayDataPayload | null>(null);
   const [clickThrough, setClickThroughState] = useState(false);
   const [manualResize, setManualResize] = useState(false);
@@ -118,7 +122,7 @@ export default function OverlayApp() {
       const clamped = Math.max(80, Math.min(height, 1100));
       if (Math.abs(clamped - lastHeight) > 1) {
         lastHeight = clamped;
-        void resizeOverlay(clamped).catch(() => undefined);
+        void resizeOverlay(windowLabel, clamped).catch(() => undefined);
       }
     };
     pushHeight();
@@ -129,7 +133,7 @@ export default function OverlayApp() {
     const observer = new ResizeObserver(pushHeight);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [payload, clickThrough, manualResize]);
+  }, [payload, clickThrough, manualResize, windowLabel]);
 
   const toggleThrough = async () => {
     const next = !clickThrough;
@@ -144,12 +148,12 @@ export default function OverlayApp() {
 
   const closeOverlay = async () => {
     try {
-      await emit(OVERLAY_CLOSED_EVENT);
+      await emit(OVERLAY_CLOSED_EVENT, windowLabel);
     } catch {
       // ignore
     }
     try {
-      await closeOverlayWindow();
+      await closeOverlayWindow(windowLabel);
     } catch {
       // ignore
     }
@@ -172,7 +176,10 @@ export default function OverlayApp() {
     void getCurrentWindow().startResizeDragging(dir).catch(() => undefined);
   };
 
-  const sections = payload?.sections ?? [];
+  const selectedSections = payload?.sections ?? [];
+  const sections = separateSection
+    ? selectedSections.filter((key) => key === separateSection)
+    : selectedSections;
   const ready = !!payload?.connected;
   return (
     <div

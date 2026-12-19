@@ -51,11 +51,14 @@ import {
   OVERLAY_READY_EVENT,
   OVERLAY_SECTION_DEFS,
   closeOverlayWindow,
+  loadOverlayLayout,
   loadOverlaySections,
-  openOverlayWindow,
+  saveOverlayLayout,
   saveOverlaySections,
   setOverlayClickThrough,
+  syncOverlayWindows,
   type OverlayDataPayload,
+  type OverlayLayout,
   type OverlaySectionKey
 } from './lib/overlay';
 import {
@@ -178,6 +181,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => initialTheme());
   const [overlaySections, setOverlaySections] = useState<OverlaySectionKey[]>(() => loadOverlaySections());
+  const [overlayLayout, setOverlayLayout] = useState<OverlayLayout>(() => loadOverlayLayout());
   const [overlayMenuOpen, setOverlayMenuOpen] = useState(false);
   const [overlayClickThrough, setOverlayClickThroughState] = useState(false);
 
@@ -220,6 +224,10 @@ export default function App() {
     saveOverlaySections(overlaySections);
   }, [overlaySections]);
 
+  useEffect(() => {
+    saveOverlayLayout(overlayLayout);
+  }, [overlayLayout]);
+
   const toggleExtraPhrase = useCallback((phrase: string) => {
     setExtraPrompt((prev) => {
       const parts = prev.split(/[；;]/).map((p) => p.trim()).filter(Boolean);
@@ -228,26 +236,44 @@ export default function App() {
     });
   }, []);
 
-  const toggleOverlaySection = useCallback((key: OverlaySectionKey) => {
-    setOverlaySections((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return OVERLAY_SECTION_DEFS.map((s) => s.key).filter((k) => next.has(k));
-    });
-  }, []);
+  const syncOverlay = useCallback(
+    async (layout: OverlayLayout, sections: OverlaySectionKey[]) => {
+      if (!isTauriRuntime()) {
+        notify('悬浮窗仅桌面应用可用');
+        return;
+      }
+      try {
+        await syncOverlayWindows(layout, sections);
+      } catch (err) {
+        notify('悬浮窗更新失败：' + errorMessage(err));
+      }
+    },
+    [notify]
+  );
+
+  const toggleOverlaySection = useCallback(
+    (key: OverlaySectionKey) => {
+      const nextSet = new Set(overlaySections);
+      if (nextSet.has(key)) nextSet.delete(key);
+      else nextSet.add(key);
+      const next = OVERLAY_SECTION_DEFS.map((s) => s.key).filter((k) => nextSet.has(k));
+      setOverlaySections(next);
+      void syncOverlay(overlayLayout, next);
+    },
+    [overlaySections, overlayLayout, syncOverlay]
+  );
+
+  const changeOverlayLayout = useCallback(
+    (next: OverlayLayout) => {
+      setOverlayLayout(next);
+      void syncOverlay(next, overlaySections);
+    },
+    [overlaySections, syncOverlay]
+  );
 
   const showOverlay = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      notify('悬浮窗仅桌面应用可用');
-      return;
-    }
-    try {
-      await openOverlayWindow();
-    } catch (err) {
-      notify('悬浮窗打开失败：' + errorMessage(err));
-    }
-  }, [notify]);
+    await syncOverlay(overlayLayout, overlaySections);
+  }, [syncOverlay, overlayLayout, overlaySections]);
 
   const closeOverlay = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -774,6 +800,30 @@ export default function App() {
                     </label>
                   ))}
                 </div>
+                <div className="overlay-layout">
+                  <div className="overlay-layout-label">展示方式</div>
+                  <div className="overlay-layout-toggle" role="group" aria-label="悬浮窗展示方式">
+                    <button
+                      type="button"
+                      className={overlayLayout === 'merged' ? 'is-active' : ''}
+                      onClick={() => changeOverlayLayout('merged')}
+                    >
+                      合并展示
+                    </button>
+                    <button
+                      type="button"
+                      className={overlayLayout === 'separate' ? 'is-active' : ''}
+                      onClick={() => changeOverlayLayout('separate')}
+                    >
+                      独立悬浮窗
+                    </button>
+                  </div>
+                  <div className="overlay-layout-hint">
+                    {overlayLayout === 'separate'
+                      ? '每个勾选区域各自一个独立悬浮窗，可分别拖动、缩放、关闭'
+                      : '所有勾选区域在同一个悬浮窗内从上到下排列'}
+                  </div>
+                </div>
                 <label className="overlay-check overlay-check-through">
                   <input
                     type="checkbox"
@@ -795,7 +845,7 @@ export default function App() {
                     关闭悬浮窗
                   </button>
                 </div>
-                <div className="overlay-menu-hint">透明背景 · 始终置顶 · 悬浮窗内可按住标题拖动</div>
+                <div className="overlay-menu-hint">透明背景 · 始终置顶 · 任意位置按住拖动 · 边缘拖动缩放</div>
               </div>
             ) : null}
           </div>

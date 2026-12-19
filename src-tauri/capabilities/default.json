@@ -4,7 +4,12 @@
   "description": "Default capability for the main JVM Tuner window",
   "windows": [
     "main",
-    "overlay"
+    "overlay",
+    "overlay-heapTrend",
+    "overlay-heapPools",
+    "overlay-generations",
+    "overlay-nonheapPools",
+    "overlay-gcRate"
   ],
   "permissions": [
     "core:default",
