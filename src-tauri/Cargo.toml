@@ -1,0 +1,24 @@
+[package]
+name = "jvm-tuner"
+version = "0.1.7"
+description = "JVM Tuner - real-time JVM monitoring and GC/heap tuning advisor"
+authors = ["JVM Tuner"]
+edition = "2021"
+rust-version = "1.92"
+
+[lib]
+name = "jvm_tuner_lib"
+# Desktop-only: rlib avoids GNU ld cdylib export-ordinal overflow on windows-gnu.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+tauri-plugin-window-state = "=2.4.1"
