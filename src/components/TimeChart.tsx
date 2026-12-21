@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { formatClock } from '../lib/format';
 
 export interface ChartSeries {
@@ -48,7 +48,7 @@ interface RenderSeries extends ChartSeries {
   baseValues: Array<number | null>;
 }
 
-export default function TimeChart({
+function TimeChart({
   timestamps,
   series,
   markers = [],
@@ -486,3 +486,5 @@ export default function TimeChart({
     </div>
   );
 }
+
+export default memo(TimeChart);

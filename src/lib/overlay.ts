@@ -84,18 +84,18 @@ export interface OverlayDataPayload {
   targetName: string;
   targetPid: number | null;
   sections: OverlaySectionKey[];
-  heapTrend: {
+  heapTrend?: {
     timestamps: number[];
     series: OverlaySeries[];
     markers: OverlayMarker[];
   };
-  heapPools: MemoryPool[];
-  generations: {
+  heapPools?: MemoryPool[];
+  generations?: {
     timestamps: number[];
     series: OverlaySeries[];
   };
-  nonheapPools: MemoryPool[];
-  gcRate: {
+  nonheapPools?: MemoryPool[];
+  gcRate?: {
     timestamps: number[];
     series: OverlaySeries[];
   };
@@ -127,6 +127,6 @@ export async function resizeOverlay(label: string, height: number): Promise<void
   return invoke<void>('resize_overlay', { label, height });
 }
 
-export async function emitOverlayReady(): Promise<void> {
-  await emit(OVERLAY_READY_EVENT);
+export async function emitOverlayReady(windowLabel: string): Promise<void> {
+  await emit(OVERLAY_READY_EVENT, windowLabel);
 }

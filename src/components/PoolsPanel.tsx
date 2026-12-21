@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { MemoryPool } from '../lib/parse';
 import { classifyPool } from '../lib/metrics';
 import { formatMiB, prettyPoolName } from '../lib/format';
@@ -27,7 +27,7 @@ export function sortPoolsForDisplay(pools: MemoryPool[]): MemoryPool[] {
   });
 }
 
-export function PoolsPanel({ title, pools }: { title: string; pools: MemoryPool[] }) {
+export const PoolsPanel = memo(function PoolsPanel({ title, pools }: { title: string; pools: MemoryPool[] }) {
   const orderedPools = useMemo(() => sortPoolsForDisplay(pools), [pools]);
   return (
     <div className="panel pools-panel">
@@ -55,4 +55,4 @@ export function PoolsPanel({ title, pools }: { title: string; pools: MemoryPool[
       )}
     </div>
   );
-}
+});

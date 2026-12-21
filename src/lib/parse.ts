@@ -24,14 +24,6 @@ export interface RuntimeInfo {
   uptime: number | null;
 }
 
-export interface ThreadInfo {
-  id: number | null;
-  name: string;
-  state: string;
-  cpu: number;
-  daemon: boolean;
-}
-
 export interface DashboardSample {
   id: number;
   receivedAt: number;
@@ -45,11 +37,9 @@ export interface DashboardSample {
   nonheapPools: MemoryPool[];
   gc: GcStat[];
   runtime: RuntimeInfo;
-  threads: ThreadInfo[];
   threadStates: Record<string, number>;
   threadCount: number;
   runnableCount: number;
-  daemonCount: number;
   gcCountTotal: number;
   gcTimeTotal: number;
 }
@@ -78,18 +68,6 @@ function toPool(raw: unknown): MemoryPool | null {
     used: num(r.used) ?? 0,
     total: num(r.total) ?? 0,
     max: maxRaw != null && maxRaw > 0 ? maxRaw : null
-  };
-}
-
-function toThread(raw: unknown): ThreadInfo | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const r = raw as Record<string, unknown>;
-  return {
-    id: num(r.id),
-    name: str(r.name) || '(unnamed)',
-    state: str(r.state) || 'UNKNOWN',
-    cpu: num(r.cpu) ?? 0,
-    daemon: Boolean(r.daemon)
   };
 }
 
@@ -134,10 +112,13 @@ export function parseDashboardEvent(event: ArthasEvent, receivedAt: number, id: 
   };
 
   const threadsRaw = Array.isArray(event.threads) ? event.threads : [];
-  const threads = threadsRaw.map(toThread).filter((t): t is ThreadInfo => Boolean(t));
   const threadStates: Record<string, number> = {};
-  for (const t of threads) {
-    threadStates[t.state] = (threadStates[t.state] ?? 0) + 1;
+  let threadCount = 0;
+  for (const raw of threadsRaw) {
+    if (!raw || typeof raw !== 'object') continue;
+    const state = str((raw as Record<string, unknown>).state) || 'UNKNOWN';
+    threadStates[state] = (threadStates[state] ?? 0) + 1;
+    threadCount += 1;
   }
 
   const heapUsed = heapSummary ? heapSummary.used : heapPools.reduce((sum, p) => sum + p.used, 0);
@@ -160,11 +141,9 @@ export function parseDashboardEvent(event: ArthasEvent, receivedAt: number, id: 
     nonheapPools,
     gc,
     runtime,
-    threads,
     threadStates,
-    threadCount: threads.length,
+    threadCount,
     runnableCount: threadStates.RUNNABLE ?? 0,
-    daemonCount: threads.filter((t) => t.daemon).length,
     gcCountTotal: gc.reduce((sum, g) => sum + g.count, 0),
     gcTimeTotal: gc.reduce((sum, g) => sum + g.time, 0)
   };

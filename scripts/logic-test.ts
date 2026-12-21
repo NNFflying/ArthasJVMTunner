@@ -129,11 +129,9 @@ function makeSamples(opts: GenOpts): DashboardSample[] {
         timestamp: t,
         uptime: 120_000 + (t - start)
       },
-      threads: [],
       threadStates: { RUNNABLE: runnableCount, WAITING: Math.max(0, threadCount - runnableCount), BLOCKED: 0 },
       threadCount,
       runnableCount,
-      daemonCount: 20,
       gcCountTotal: youngCount + oldCount + Math.floor(i / 25),
       gcTimeTotal: youngTime + oldTime + Math.floor(i / 25)
     });

@@ -1,6 +1,6 @@
 [package]
 name = "jvm-tuner"
-version = "0.1.11"
+version = "0.1.12"
 description = "JVM Tuner - real-time JVM monitoring and GC/heap tuning advisor"
 authors = ["JVM Tuner"]
 edition = "2021"

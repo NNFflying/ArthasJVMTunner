@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "jvm-tuner"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

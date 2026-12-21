@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emit, emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   Activity,
   AlertTriangle,
@@ -88,6 +88,20 @@ import {
 const MAX_SAMPLES = 1800; // 30 minutes at 1 sample/sec
 const SAMPLE_INTERVAL_MS = 1000;
 const CHART_WINDOW_MS = 300_000;
+const JVM_INFO_REFRESH_MS = 5 * 60_000;
+
+function samplingDelayMs(errorStreak: number): number {
+  if (errorStreak < 3) return SAMPLE_INTERVAL_MS;
+  return Math.min(15_000, SAMPLE_INTERVAL_MS * 2 ** Math.min(errorStreak - 2, 4));
+}
+
+function withSamplingRetryMessage(message: string, errorStreak: number): string {
+  if (errorStreak < 3) return message;
+  return message + '（连续 ' + errorStreak + ' 次采样失败，' + samplingDelayMs(errorStreak) / 1000 + ' 秒后重试）';
+}
+
+const formatChartMiB = (v: number) => (v >= 1024 ? (v / 1024).toFixed(1) + 'G' : Math.round(v) + 'M');
+const formatChartRate = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
 
 type Theme = 'light' | 'dark';
 const THEME_KEY = 'jvm-tuner-theme';
@@ -184,6 +198,7 @@ export default function App() {
   const [overlayLayout, setOverlayLayout] = useState<OverlayLayout>(() => loadOverlayLayout());
   const [overlayMenuOpen, setOverlayMenuOpen] = useState(false);
   const [overlayClickThrough, setOverlayClickThroughState] = useState(false);
+  const [overlayTargets, setOverlayTargets] = useState<string[]>([]);
 
   const sampleIdRef = useRef(0);
   const toastTimer = useRef<number | null>(null);
@@ -244,6 +259,7 @@ export default function App() {
       }
       try {
         await syncOverlayWindows(layout, sections);
+        setOverlayTargets(layout === 'separate' ? sections.map((key) => 'overlay-' + key) : ['overlay']);
       } catch (err) {
         notify('悬浮窗更新失败：' + errorMessage(err));
       }
@@ -282,6 +298,7 @@ export default function App() {
     } catch (err) {
       notify('悬浮窗关闭失败：' + errorMessage(err));
     }
+    setOverlayTargets([]);
     setOverlayClickThroughState(false);
   }, [notify]);
 
@@ -403,16 +420,19 @@ export default function App() {
             (statusEvent && typeof statusEvent.message === 'string' && statusEvent.message) ||
             (messageEvent && typeof messageEvent.message === 'string' && messageEvent.message) ||
             'dashboard 未返回 dashboard 事件';
-          setSamplingError(detail);
+          setSamplingError(withSamplingRetryMessage(detail, errorStreak));
         }
       } catch (err) {
         if (cancelled) return;
         errorStreak += 1;
-        setSamplingError(errorMessage(err) + (errorStreak >= 3 ? '（连续 ' + errorStreak + ' 次采样失败，将继续重试）' : ''));
+        setSamplingError(withSamplingRetryMessage(errorMessage(err), errorStreak));
       } finally {
         if (!cancelled) {
           const elapsed = Date.now() - started;
-          timer = window.setTimeout(tick, Math.max(250, SAMPLE_INTERVAL_MS - elapsed));
+          const delay = errorStreak >= 3
+            ? samplingDelayMs(errorStreak)
+            : Math.max(250, SAMPLE_INTERVAL_MS - elapsed);
+          timer = window.setTimeout(tick, delay);
         }
       }
     };
@@ -424,7 +444,7 @@ export default function App() {
     };
   }, [connection, paused]);
 
-  // Fetch JVM arguments / collectors once per minute (needed for -Xmx/-Xms & collector advice).
+  // Fetch JVM arguments / collectors once every five minutes (needed for -Xmx/-Xms & collector advice).
   useEffect(() => {
     if (!connection) return;
     const baseUrl = connection.baseUrl;
@@ -457,7 +477,7 @@ export default function App() {
       }
     };
     void load();
-    const timer = window.setInterval(() => void load(), 60_000);
+    const timer = window.setInterval(() => void load(), JVM_INFO_REFRESH_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -515,30 +535,55 @@ export default function App() {
   }, [connection]);
 
   const emitOverlayData = useCallback(() => {
-    if (!isTauriRuntime()) return;
-    const payload: OverlayDataPayload = {
+    if (!isTauriRuntime() || overlayTargets.length === 0) return;
+    const basePayload = {
       connected: !!connection && !!latest,
       targetName: connection?.name ?? '',
-      targetPid: connection?.pid ?? null,
-      sections: overlaySections,
-      heapTrend: {
-        timestamps: poolSeries.timestamps,
-        series: heapChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed })),
-        markers: gcMarkers
-      },
-      heapPools: latest?.heapPools ?? [],
-      generations: {
-        timestamps: poolSeries.timestamps,
-        series: poolChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
-      },
-      nonheapPools: latest?.nonheapPools ?? [],
-      gcRate: {
-        timestamps: gcRates.timestamps,
-        series: gcChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
-      }
+      targetPid: connection?.pid ?? null
     };
-    void emit(OVERLAY_DATA_EVENT, payload).catch(() => undefined);
-  }, [connection, latest, overlaySections, poolSeries, heapChartSeries, gcMarkers, poolChartSeries, gcChartSeries, gcRates]);
+
+    const emitForSections = (label: string, sections: OverlaySectionKey[]) => {
+      const payload: OverlayDataPayload = {
+        ...basePayload,
+        sections
+      };
+      if (sections.includes('heapTrend')) {
+        payload.heapTrend = {
+          timestamps: poolSeries.timestamps,
+          series: heapChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed })),
+          markers: gcMarkers
+        };
+      }
+      if (sections.includes('heapPools')) {
+        payload.heapPools = latest?.heapPools ?? [];
+      }
+      if (sections.includes('generations')) {
+        payload.generations = {
+          timestamps: poolSeries.timestamps,
+          series: poolChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
+        };
+      }
+      if (sections.includes('nonheapPools')) {
+        payload.nonheapPools = latest?.nonheapPools ?? [];
+      }
+      if (sections.includes('gcRate')) {
+        payload.gcRate = {
+          timestamps: gcRates.timestamps,
+          series: gcChartSeries.map((s) => ({ label: s.label, color: s.color, values: s.values, area: s.area, dashed: s.dashed }))
+        };
+      }
+      void emitTo(label, OVERLAY_DATA_EVENT, payload).catch(() => undefined);
+    };
+
+    for (const label of overlayTargets) {
+      if (label.startsWith('overlay-')) {
+        const key = label.slice('overlay-'.length) as OverlaySectionKey;
+        emitForSections(label, overlaySections.filter((section) => section === key));
+      } else {
+        emitForSections(label, overlaySections);
+      }
+    }
+  }, [overlayTargets, connection, latest, overlaySections, poolSeries, heapChartSeries, gcMarkers, poolChartSeries, gcChartSeries, gcRates]);
 
   useEffect(() => {
     overlayEmitterRef.current = emitOverlayData;
@@ -551,12 +596,19 @@ export default function App() {
     const unlisteners: UnlistenFn[] = [];
     const setup = async () => {
       try {
-        const offReady = await listen(OVERLAY_READY_EVENT, () => overlayEmitterRef.current());
+        const offReady = await listen<string>(OVERLAY_READY_EVENT, (event) => {
+          const label = event.payload;
+          if (disposed || typeof label !== 'string' || !label) return;
+          setOverlayTargets((prev) => (prev.includes(label) ? prev : [...prev, label]));
+          overlayEmitterRef.current();
+        });
         const offThrough = await listen<boolean>(OVERLAY_CLICK_THROUGH_CHANGED_EVENT, (event) => {
           if (!disposed) setOverlayClickThroughState(event.payload);
         });
-        const offClosed = await listen(OVERLAY_CLOSED_EVENT, () => {
-          if (!disposed) setOverlayClickThroughState(false);
+        const offClosed = await listen<string | null>(OVERLAY_CLOSED_EVENT, (event) => {
+          if (disposed) return;
+          const label = typeof event.payload === 'string' && event.payload ? event.payload : null;
+          setOverlayTargets((prev) => (label ? prev.filter((target) => target !== label) : []));
         });
         if (disposed) {
           offReady();
@@ -575,6 +627,10 @@ export default function App() {
       for (const off of unlisteners) off();
     };
   }, []);
+
+  useEffect(() => {
+    if (overlayTargets.length === 0) setOverlayClickThroughState(false);
+  }, [overlayTargets.length]);
 
   const buildDigestNow = useCallback(() => {
     if (!targetInfo) return '';
@@ -924,7 +980,7 @@ export default function App() {
                       series={heapChartSeries}
                       markers={gcMarkers}
                       height={220}
-                      formatValue={(v) => (v >= 1024 ? (v / 1024).toFixed(1) + 'G' : Math.round(v) + 'M')}
+                      formatValue={formatChartMiB}
                     />
                   </div>
                 </section>
@@ -940,7 +996,7 @@ export default function App() {
                       timestamps={poolSeries.timestamps}
                       series={poolChartSeries}
                       height={180}
-                      formatValue={(v) => (v >= 1024 ? (v / 1024).toFixed(1) + 'G' : Math.round(v) + 'M')}
+                      formatValue={formatChartMiB}
                     />
                   </div>
                 </section>
@@ -956,7 +1012,7 @@ export default function App() {
                       timestamps={gcRates.timestamps}
                       series={gcChartSeries}
                       height={180}
-                      formatValue={(v) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1))}
+                      formatValue={formatChartRate}
                     />
                   </div>
                 </section>
@@ -1077,7 +1133,7 @@ export default function App() {
                 <section className="panel jvm-panel">
                   <div className="panel-head">
                     <h3>JVM 参数</h3>
-                    <span className="muted">来自 jvm 命令 · 每 60 秒刷新</span>
+                    <span className="muted">来自 jvm 命令 · 每 5 分钟刷新</span>
                   </div>
                   <div className="jvm-meta">
                     <div className="runtime-item">

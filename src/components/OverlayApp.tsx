@@ -101,7 +101,7 @@ export default function OverlayApp({ windowLabel }: { windowLabel: string }) {
           return;
         }
         unlisteners.push(offData, offThrough);
-        await emitOverlayReady();
+        await emitOverlayReady(windowLabel);
       } catch {
         // overlay will receive the next broadcast when the main window emits
       }
@@ -111,7 +111,7 @@ export default function OverlayApp({ windowLabel }: { windowLabel: string }) {
       disposed = true;
       for (const off of unlisteners) off();
     };
-  }, []);
+  }, [windowLabel]);
 
   useEffect(() => {
     const node = rootRef.current;
@@ -133,7 +133,7 @@ export default function OverlayApp({ windowLabel }: { windowLabel: string }) {
     const observer = new ResizeObserver(pushHeight);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [payload, clickThrough, manualResize, windowLabel]);
+  }, [manualResize, windowLabel]);
 
   const toggleThrough = async () => {
     const next = !clickThrough;
@@ -212,47 +212,47 @@ export default function OverlayApp({ windowLabel }: { windowLabel: string }) {
         <div className="ov-empty">请在主窗口「悬浮窗」菜单勾选展示内容</div>
       ) : (
         <div className="ov-sections">
-          {sections.includes('heapTrend') ? (
+          {sections.includes('heapTrend') && payload?.heapTrend ? (
             <section className="ov-section">
               <div className="ov-title">堆内存趋势（MiB）</div>
               <TimeChart
-                timestamps={payload!.heapTrend.timestamps}
-                series={payload!.heapTrend.series}
-                markers={payload!.heapTrend.markers}
+                timestamps={payload.heapTrend.timestamps}
+                series={payload.heapTrend.series}
+                markers={payload.heapTrend.markers}
                 height={138}
                 formatValue={formatMiBValue}
               />
             </section>
           ) : null}
-          {sections.includes('heapPools') ? (
+          {sections.includes('heapPools') && payload?.heapPools ? (
             <section className="ov-section">
               <div className="ov-title">堆内存池</div>
-              <OverlayPools pools={payload!.heapPools} />
+              <OverlayPools pools={payload.heapPools} />
             </section>
           ) : null}
-          {sections.includes('generations') ? (
+          {sections.includes('generations') && payload?.generations ? (
             <section className="ov-section">
               <div className="ov-title">分代 / Metaspace（MiB）</div>
               <TimeChart
-                timestamps={payload!.generations.timestamps}
-                series={payload!.generations.series}
+                timestamps={payload.generations.timestamps}
+                series={payload.generations.series}
                 height={120}
                 formatValue={formatMiBValue}
               />
             </section>
           ) : null}
-          {sections.includes('nonheapPools') ? (
+          {sections.includes('nonheapPools') && payload?.nonheapPools ? (
             <section className="ov-section">
               <div className="ov-title">非堆内存池</div>
-              <OverlayPools pools={payload!.nonheapPools} />
+              <OverlayPools pools={payload.nonheapPools} />
             </section>
           ) : null}
-          {sections.includes('gcRate') ? (
+          {sections.includes('gcRate') && payload?.gcRate ? (
             <section className="ov-section">
               <div className="ov-title">GC 频率（次/分钟）</div>
               <TimeChart
-                timestamps={payload!.gcRate.timestamps}
-                series={payload!.gcRate.series}
+                timestamps={payload.gcRate.timestamps}
+                series={payload.gcRate.series}
                 height={118}
                 formatValue={formatRateValue}
               />

@@ -9,14 +9,15 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg(desktop)]
 use tauri_plugin_window_state::StateFlags;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize)]
@@ -571,65 +572,68 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn read_response_bytes_limited(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+    read_error_prefix: &str,
+    overflow_message: &str,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut limited = response.take(max_bytes as u64 + 1);
+    limited
+        .read_to_end(&mut body)
+        .map_err(|e| format!("{read_error_prefix}{e}"))?;
+    if body.len() > max_bytes {
+        return Err(overflow_message.to_string());
+    }
+    Ok(body)
+}
+
+fn arthas_http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(4000))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(2)
+                .build()
+                .map_err(|e| format!("初始化 Arthas HTTP 客户端失败：{e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
 fn post_json(
     base_url: &str,
     body: &serde_json::Value,
     timeout_ms: u64,
 ) -> Result<ArthasHttpResponse, String> {
     let parsed = parse_base_url(base_url)?;
-    let payload = serde_json::to_vec(body).map_err(|e| format!("请求序列化失败：{e}"))?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-
-    let addrs: Vec<_> = parsed
-        .address
-        .to_socket_addrs()
-        .map_err(|e| format!("无法解析地址 {}：{e}", parsed.address))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("无法解析地址 {}", parsed.address));
-    }
-
-    let mut stream: Option<TcpStream> = None;
-    let mut last_err: Option<std::io::Error> = None;
-    for addr in addrs {
-        let remaining = remaining_timeout(&deadline)?;
-        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(4000))) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
+    let url = format!("http://{}{}", parsed.authority, parsed.path);
+    let client = arthas_http_client()?;
+    let response = client
+        .post(&url)
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
+        .json(body)
+        .send()
+        .map_err(|e| {
+            if e.is_timeout() {
+                "请求超时：等待 Arthas 响应超时".to_string()
+            } else if e.is_connect() {
+                format!("无法连接 Arthas（{}）：{e}", base_url.trim())
+            } else {
+                format!("向 Arthas 发送请求失败：{e}")
             }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let mut stream =
-        stream.ok_or_else(|| map_connect_error(last_err, &parsed.address, base_url.trim()))?;
-
-    let request_head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        parsed.path,
-        parsed.authority,
-        payload.len()
-    );
-
-    stream
-        .set_write_timeout(Some(remaining_timeout(&deadline)?))
-        .map_err(|e| format!("设置写超时失败：{e}"))?;
-    stream
-        .write_all(request_head.as_bytes())
-        .and_then(|_| stream.write_all(&payload))
-        .and_then(|_| stream.flush())
-        .map_err(|e| match e.kind() {
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                "请求超时：发送请求超时".to_string()
-            }
-            _ => format!("向 Arthas 发送请求失败：{e}"),
         })?;
-
-    stream
-        .set_read_timeout(Some(remaining_timeout(&deadline)?))
-        .map_err(|e| format!("设置读超时失败：{e}"))?;
-    let mut reader = BufReader::new(stream);
-    let (status, body_bytes) = read_http_response(&mut reader)?;
+    let status = response.status().as_u16();
+    let body_bytes = read_response_bytes_limited(
+        response,
+        MAX_BODY_BYTES,
+        "读取 Arthas 响应失败：",
+        "Arthas 响应超过 16 MiB 上限",
+    )?;
     Ok(ArthasHttpResponse {
         status,
         body: String::from_utf8_lossy(&body_bytes).into_owned(),
@@ -1255,27 +1259,6 @@ async fn attach_jvm(app: tauri::AppHandle, pid: u32) -> Result<AttachResult, Str
         .map_err(|e| format!("内部任务失败：{e}"))?
 }
 
-fn port_from_base_url(base_url: &str) -> Option<u16> {
-    let parsed = parse_base_url(base_url).ok()?;
-    let (_, port) = parsed.address.rsplit_once(':')?;
-    port.parse::<u16>().ok()
-}
-
-fn stop_arthas_endpoint(base_url: &str) {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return;
-    }
-    if let Some(port) = port_from_base_url(trimmed) {
-        if !tcp_port_open(port) {
-            return;
-        }
-    }
-    let body = serde_json::json!({ "action": "exec", "command": "stop", "execTimeout": "1000" });
-    let _ = post_json(trimmed, &body, 1400);
-    std::thread::sleep(Duration::from_millis(150));
-}
-
 /// Detach from the currently monitored JVM: stop the Arthas instance this app launched (if it is
 /// still the same target) and clear the Rust-side attach state so the next attach starts clean.
 #[tauri::command]
@@ -1289,22 +1272,6 @@ async fn detach_jvm(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-async fn shutdown_app(app: tauri::AppHandle, base_url: Option<String>) -> Result<(), String> {
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        {
-            let state = handle.state::<AttachManager>();
-            stop_managed(state.inner());
-        }
-        if let Some(url) = base_url {
-            stop_arthas_endpoint(&url);
-        }
-        handle.exit(0);
-    });
-    Ok(())
-}
-
 // ---------- JVM Tuner: transparent always-on-top overlay windows ----------
 
 const OVERLAY_WIDTH: f64 = 360.0;
@@ -1315,6 +1282,8 @@ const OVERLAY_SECTIONS: [(&str, &str, f64, f64); 5] = [
     ("nonheapPools", "非堆内存池", 360.0, 250.0),
     ("gcRate", "GC 频率", 380.0, 195.0),
 ];
+
+const OVERLAY_CLOSED_EVENT: &str = "overlay:closed";
 
 fn is_overlay_label(label: &str) -> bool {
     label == "overlay" || label.starts_with("overlay-")
@@ -1841,6 +1810,30 @@ fn ai_chat_blocking(req: AiChatRequest) -> Result<AiChatResponse, String> {
     ai_chat_blocking_with_context(req, None)
 }
 
+fn ai_http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| format!("初始化 AI HTTP 客户端失败：{e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn read_ai_response_text(response: reqwest::blocking::Response) -> Result<String, String> {
+    let bytes = read_response_bytes_limited(
+        response,
+        MAX_AI_RESPONSE_BYTES,
+        "读取 AI 响应失败：",
+        "AI 响应超过 8 MiB 上限",
+    )?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("读取 AI 响应失败：响应不是有效的 UTF-8（{e}）"))
+}
+
 fn ai_chat_blocking_with_context(
     req: AiChatRequest,
     store: Option<&AiContextStore>,
@@ -1856,11 +1849,7 @@ fn ai_chat_blocking_with_context(
         return Err("请先在「AI 设置」中填写模型名".to_string());
     }
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(120_000).clamp(5_000, 300_000));
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("初始化 AI HTTP 客户端失败：{e}"))?;
+    let client = ai_http_client()?;
 
     let api_key = req.api_key.trim();
     let anthropic_max_tokens = req.max_tokens.unwrap_or(8192);
@@ -1923,6 +1912,7 @@ fn ai_chat_blocking_with_context(
             }
             let mut builder = client
                 .post(&endpoint)
+                .timeout(timeout)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
             if !api_key.is_empty() {
@@ -1938,7 +1928,7 @@ fn ai_chat_blocking_with_context(
                 }
             })?;
             let status = response.status();
-            let text = response.text().map_err(|e| format!("读取 AI 响应失败：{e}"))?;
+            let text = read_ai_response_text(response)?;
             if !status.is_success() {
                 if status.as_u16() == 400 && request_disable_thinking && !thinking_fallback_done && attempt < 4 {
                     // Some Anthropic-compatible gateways reject the `thinking` field; retry without it once.
@@ -1984,7 +1974,7 @@ fn ai_chat_blocking_with_context(
         if let Some(max_tokens) = req.max_tokens {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
-        let mut builder = client.post(&endpoint).json(&body);
+        let mut builder = client.post(&endpoint).timeout(timeout).json(&body);
         if !api_key.is_empty() {
             builder = builder.bearer_auth(api_key);
         }
@@ -1998,7 +1988,7 @@ fn ai_chat_blocking_with_context(
             }
         })?;
         let status = response.status();
-        let text = response.text().map_err(|e| format!("读取 AI 响应失败：{e}"))?;
+        let text = read_ai_response_text(response)?;
         if !status.is_success() {
             return Err(format!(
                 "AI 接口返回 HTTP {}：{}",
@@ -2118,7 +2108,6 @@ pub fn run() {
             list_java_processes,
             attach_jvm,
             detach_jvm,
-            shutdown_app,
             sync_overlay_windows,
             close_overlay_window,
             set_overlay_click_through,
@@ -2129,15 +2118,17 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                let attach = window.app_handle().state::<AttachManager>();
-                stop_managed(attach.inner());
-                let contexts = window.app_handle().state::<AiContextStore>();
-                contexts.inner().reset_all();
+                let handle = window.app_handle();
                 if window.label() == "main" {
-                    let handle = window.app_handle();
                     for label in overlay_labels(handle) {
                         close_overlay_by_label(handle, &label);
                     }
+                } else if is_overlay_label(window.label()) {
+                    let _ = handle.emit_to(
+                        "main",
+                        OVERLAY_CLOSED_EVENT,
+                        window.label().to_string(),
+                    );
                 }
             }
         })
