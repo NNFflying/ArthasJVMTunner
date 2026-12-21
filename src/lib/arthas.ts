@@ -50,6 +50,8 @@ export interface AiConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** Anthropic only: send thinking: {type:"disabled"} when the gateway supports it. */
+  disableThinking?: boolean;
 }
 
 export interface AiChatRequest {
@@ -64,6 +66,7 @@ export interface AiChatRequest {
   processName?: string;
   /** Compact incremental digest used when the backend already holds a session for this PID. */
   deltaPrompt?: string;
+  disableThinking?: boolean;
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;

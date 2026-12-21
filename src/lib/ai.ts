@@ -26,13 +26,14 @@ export function loadAiConfig(): AiConfig {
         protocol: parsed.protocol === 'anthropic' ? 'anthropic' : 'openai',
         baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : '',
         apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
-        model: typeof parsed.model === 'string' ? parsed.model : ''
+        model: typeof parsed.model === 'string' ? parsed.model : '',
+        disableThinking: parsed.disableThinking === true
       };
     }
   } catch {
     // ignore storage failures
   }
-  return { protocol: 'openai', baseUrl: '', apiKey: '', model: '' };
+  return { protocol: 'openai', baseUrl: '', apiKey: '', model: '', disableThinking: false };
 }
 
 export function saveAiConfig(config: AiConfig): void {

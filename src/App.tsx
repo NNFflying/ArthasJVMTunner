@@ -616,6 +616,7 @@ export default function App() {
         deltaPrompt: buildAiDeltaUserPrompt(deltaDigest, extraPrompt),
         contextPid: pid,
         processName: connection.name,
+        disableThinking: aiConfig.protocol === 'anthropic' ? aiConfig.disableThinking === true : false,
         temperature: 0.2,
         maxTokens: aiConfig.protocol === 'anthropic' ? 8192 : 2000,
         timeoutMs: 120000

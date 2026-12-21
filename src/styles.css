@@ -516,6 +516,9 @@ h1, h2, h3, h4, p { margin: 0; }
 .field input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .field input::placeholder { color: var(--faint); }
 .field small { color: var(--faint); font-size: 11.5px; line-height: 1.45; }
+.ai-check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.field > span.ai-check-row { font-weight: 500; color: var(--text-2); }
+.field .ai-check-row input { width: 14px; height: 14px; padding: 0; flex: none; accent-color: var(--accent); }
 
 .digest-card { width: 900px; max-width: 100%; }
 .digest-pre {

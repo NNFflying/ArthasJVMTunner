@@ -1499,6 +1499,9 @@ struct AiChatRequest {
     /// Compact incremental update used when a conversation context already exists.
     #[serde(default)]
     delta_prompt: Option<String>,
+    /// Anthropic only: request `thinking: {"type":"disabled"}` to avoid reasoning consuming the output budget.
+    #[serde(default)]
+    disable_thinking: Option<bool>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -1723,15 +1726,8 @@ fn normalize_anthropic_endpoint(base_url: &str) -> Result<String, String> {
     Ok(format!("{trimmed}/v1/messages"))
 }
 
-/// Explain why an Anthropic Messages response produced no text block.
-fn anthropic_missing_text_message(json: &serde_json::Value, max_tokens: u32, raw: &str) -> String {
-    let stop_reason = json
-        .get("stop_reason")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let has_thinking = json
-        .get("content")
+fn anthropic_has_thinking(json: &serde_json::Value) -> bool {
+    json.get("content")
         .and_then(|v| v.as_array())
         .map(|blocks| {
             blocks.iter().any(|block| {
@@ -1739,11 +1735,36 @@ fn anthropic_missing_text_message(json: &serde_json::Value, max_tokens: u32, raw
                 kind == "thinking" || kind == "redacted_thinking" || block.get("thinking").is_some()
             })
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+fn ai_error_detail(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| e.as_str().map(|s| s.to_string()))
+                })
+        })
+        .unwrap_or_else(|| trim_snippet(text.trim(), 600))
+}
+
+/// Explain why an Anthropic Messages response produced no text block.
+fn anthropic_missing_text_message(json: &serde_json::Value, max_tokens: u32, raw: &str) -> String {
+    let stop_reason = json
+        .get("stop_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let has_thinking = anthropic_has_thinking(json);
     let snippet = trim_snippet(raw.trim(), 300);
     if has_thinking && stop_reason == "max_tokens" {
         return format!(
-            "Anthropic 响应只返回了 thinking 思考内容，没有正式回答（stop_reason=max_tokens，max_tokens={max_tokens}）。模型把输出额度全部用于深度思考，请调大 max_tokens 或关闭深度思考后重试。原始响应：{snippet}"
+            "Anthropic 响应只返回了 thinking 思考内容，没有正式回答（stop_reason=max_tokens，max_tokens={max_tokens}）。模型把输出额度全部用于深度思考，请调大 max_tokens、在「AI 设置」中勾选「关闭深度思考」，或改用非推理模型后重试。原始响应：{snippet}"
         );
     }
     if stop_reason == "max_tokens" {
@@ -1878,26 +1899,78 @@ fn ai_chat_blocking_with_context(
             }));
         }
     }
-    let builder = if protocol == "anthropic" {
+    let (content, model_name, prompt_tokens, completion_tokens) = if protocol == "anthropic" {
         // Anthropic Messages API: system is a top-level field, max_tokens is required.
         let mut messages = history_messages.clone();
         messages.push(serde_json::json!({ "role": "user", "content": new_user_prompt }));
-        let body = serde_json::json!({
-            "model": model,
-            "max_tokens": anthropic_max_tokens,
-            "system": req.system_prompt,
-            "messages": messages,
-            "temperature": req.temperature.unwrap_or(0.2),
-            "stream": false
-        });
-        let mut b = client
-            .post(&endpoint)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if !api_key.is_empty() {
-            b = b.header("x-api-key", api_key);
+        let mut attempt_max_tokens = anthropic_max_tokens;
+        let mut request_disable_thinking = req.disable_thinking.unwrap_or(false);
+        let mut thinking_fallback_done = false;
+        let mut attempt = 0u32;
+        const MAX_ANTHROPIC_TOKENS: u32 = 32768;
+        loop {
+            attempt += 1;
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": attempt_max_tokens,
+                "system": req.system_prompt,
+                "messages": messages,
+                "temperature": req.temperature.unwrap_or(0.2),
+                "stream": false
+            });
+            if request_disable_thinking {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+            let mut builder = client
+                .post(&endpoint)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+            if !api_key.is_empty() {
+                builder = builder.header("x-api-key", api_key);
+            }
+            let response = builder.send().map_err(|e| {
+                if e.is_timeout() {
+                    "AI 请求超时：请检查网络、API 地址或调大超时时间".to_string()
+                } else if e.is_connect() {
+                    format!("无法连接 AI 接口（{endpoint}）：{e}")
+                } else {
+                    format!("AI 请求失败：{e}")
+                }
+            })?;
+            let status = response.status();
+            let text = response.text().map_err(|e| format!("读取 AI 响应失败：{e}"))?;
+            if !status.is_success() {
+                if status.as_u16() == 400 && request_disable_thinking && !thinking_fallback_done && attempt < 4 {
+                    // Some Anthropic-compatible gateways reject the `thinking` field; retry without it once.
+                    request_disable_thinking = false;
+                    thinking_fallback_done = true;
+                    continue;
+                }
+                return Err(format!(
+                    "AI 接口返回 HTTP {}：{}",
+                    status.as_u16(),
+                    ai_error_detail(&text)
+                ));
+            }
+            let json: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("AI 返回非 JSON 响应：{e}（{}）", trim_snippet(text.trim(), 200)))?;
+            if let Some(text_content) = extract_anthropic_content(&json) {
+                let model_name = json.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let prompt_tokens = json.pointer("/usage/input_tokens").and_then(|v| v.as_u64());
+                let completion_tokens = json.pointer("/usage/output_tokens").and_then(|v| v.as_u64());
+                break (text_content, model_name, prompt_tokens, completion_tokens);
+            }
+            let stop_reason = json.get("stop_reason").and_then(|v| v.as_str()).unwrap_or("");
+            let thinking_only = anthropic_has_thinking(&json);
+            if stop_reason == "max_tokens" && attempt_max_tokens < MAX_ANTHROPIC_TOKENS && attempt < 4 {
+                attempt_max_tokens = (attempt_max_tokens.saturating_mul(2)).min(MAX_ANTHROPIC_TOKENS);
+                if thinking_only && !thinking_fallback_done {
+                    request_disable_thinking = true;
+                }
+                continue;
+            }
+            return Err(anthropic_missing_text_message(&json, attempt_max_tokens, &text));
         }
-        b
     } else {
         let mut messages = vec![serde_json::json!({ "role": "system", "content": req.system_prompt })];
         messages.extend(history_messages.clone());
@@ -1911,63 +1984,40 @@ fn ai_chat_blocking_with_context(
         if let Some(max_tokens) = req.max_tokens {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
-        let mut b = client.post(&endpoint).json(&body);
+        let mut builder = client.post(&endpoint).json(&body);
         if !api_key.is_empty() {
-            b = b.bearer_auth(api_key);
+            builder = builder.bearer_auth(api_key);
         }
-        b
-    };
-    let response = builder.send().map_err(|e| {
-        if e.is_timeout() {
-            "AI 请求超时：请检查网络、API 地址或调大超时时间".to_string()
-        } else if e.is_connect() {
-            format!("无法连接 AI 接口（{endpoint}）：{e}")
-        } else {
-            format!("AI 请求失败：{e}")
-        }
-    })?;
-
-    let status = response.status();
-    let text = response.text().map_err(|e| format!("读取 AI 响应失败：{e}"))?;
-    if !status.is_success() {
-        let detail = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .and_then(|e| {
-                        e.get("message")
-                            .and_then(|m| m.as_str())
-                            .map(|s| s.to_string())
-                            .or_else(|| e.as_str().map(|s| s.to_string()))
-                    })
-            })
-            .unwrap_or_else(|| trim_snippet(text.trim(), 600));
-        return Err(format!("AI 接口返回 HTTP {}：{}", status.as_u16(), detail));
-    }
-
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("AI 返回非 JSON 响应：{e}（{}）", trim_snippet(text.trim(), 200)))?;
-    let (content, prompt_tokens, completion_tokens) = if protocol == "anthropic" {
-        let content = extract_anthropic_content(&json).ok_or_else(|| {
-            anthropic_missing_text_message(&json, anthropic_max_tokens, &text)
+        let response = builder.send().map_err(|e| {
+            if e.is_timeout() {
+                "AI 请求超时：请检查网络、API 地址或调大超时时间".to_string()
+            } else if e.is_connect() {
+                format!("无法连接 AI 接口（{endpoint}）：{e}")
+            } else {
+                format!("AI 请求失败：{e}")
+            }
         })?;
-        (
-            content,
-            json.pointer("/usage/input_tokens").and_then(|v| v.as_u64()),
-            json.pointer("/usage/output_tokens").and_then(|v| v.as_u64()),
-        )
-    } else {
+        let status = response.status();
+        let text = response.text().map_err(|e| format!("读取 AI 响应失败：{e}"))?;
+        if !status.is_success() {
+            return Err(format!(
+                "AI 接口返回 HTTP {}：{}",
+                status.as_u16(),
+                ai_error_detail(&text)
+            ));
+        }
+        let json: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("AI 返回非 JSON 响应：{e}（{}）", trim_snippet(text.trim(), 200)))?;
         let content = extract_chat_content(&json).ok_or_else(|| {
             format!(
                 "AI 响应缺少 choices[0].message.content：{}",
                 trim_snippet(text.trim(), 300)
             )
         })?;
-        (
-            content,
-            json.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()),
-            json.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()),
-        )
+        let model_name = json.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let prompt_tokens = json.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64());
+        let completion_tokens = json.pointer("/usage/completion_tokens").and_then(|v| v.as_u64());
+        (content, model_name, prompt_tokens, completion_tokens)
     };
     let context_turns = match (store, req.context_pid) {
         (Some(store), Some(pid)) => store.record_turn(
@@ -1981,7 +2031,7 @@ fn ai_chat_blocking_with_context(
     };
     Ok(AiChatResponse {
         content,
-        model: json.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        model: model_name,
         prompt_tokens,
         completion_tokens,
         context_used,
@@ -2312,6 +2362,7 @@ mod tests {
             context_pid: None,
             process_name: None,
             delta_prompt: None,
+            disable_thinking: None,
             temperature: None,
             max_tokens: Some(128),
             timeout_ms: Some(5000),
@@ -2486,6 +2537,7 @@ mod tests {
             context_pid: None,
             process_name: None,
             delta_prompt: None,
+            disable_thinking: None,
             temperature: None,
             max_tokens: Some(128),
             timeout_ms: Some(5000),
@@ -2509,5 +2561,105 @@ mod tests {
         assert!(text.contains("\"system\":\"sys prompt\""), "system must be top-level");
         assert!(text.contains("\"max_tokens\":128"), "max_tokens must be sent");
         assert!(text.contains("\"role\":\"user\"") && text.contains("user prompt"));
+    }
+
+    #[test]
+    fn ai_chat_anthropic_retries_when_thinking_exhausts_max_tokens() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let handle = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let mut req: Vec<u8> = Vec::new();
+                stream.set_read_timeout(Some(Duration::from_millis(800))).ok();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&req[..pos]).to_lowercase();
+                                let len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                if req.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                captured_clone.lock().unwrap().push(String::from_utf8_lossy(&req).into_owned());
+                let payload = if index == 0 {
+                    serde_json::json!({
+                        "id": "msg_think",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "xing4.1-preview",
+                        "stop_reason": "max_tokens",
+                        "content": [{ "type": "thinking", "signature": "sig", "thinking": "Let me analyze..." }],
+                        "usage": { "input_tokens": 30, "output_tokens": 128 }
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": "msg_answer",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "xing4.1-preview",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": r#"{"summary":"retried ok","findings":[]}"# }],
+                        "usage": { "input_tokens": 31, "output_tokens": 12 }
+                    })
+                };
+                let body = serde_json::to_string(&payload).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let req = AiChatRequest {
+            base_url: format!("http://{}", addr),
+            protocol: Some("anthropic".to_string()),
+            api_key: "sk-ant-test".to_string(),
+            model: "xing4.1-preview".to_string(),
+            system_prompt: "sys prompt".to_string(),
+            user_prompt: "user prompt".to_string(),
+            context_pid: None,
+            process_name: None,
+            delta_prompt: None,
+            disable_thinking: None,
+            temperature: None,
+            max_tokens: Some(128),
+            timeout_ms: Some(5000),
+        };
+        let res = ai_chat_blocking(req).unwrap();
+        handle.join().unwrap();
+        assert_eq!(res.content, r#"{"summary":"retried ok","findings":[]}"#);
+        assert_eq!(res.model.as_deref(), Some("xing4.1-preview"));
+        assert_eq!(res.prompt_tokens, Some(31));
+        assert_eq!(res.completion_tokens, Some(12));
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("\"max_tokens\":128"));
+        assert!(!requests[0].contains("\"thinking\":{\"type\":\"disabled\"}"));
+        assert!(requests[1].contains("\"max_tokens\":256"), "retry should double max_tokens");
+        assert!(
+            requests[1].contains("\"thinking\":{\"type\":\"disabled\"}"),
+            "retry should ask to disable thinking"
+        );
     }
 }

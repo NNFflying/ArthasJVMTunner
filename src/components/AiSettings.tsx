@@ -13,6 +13,7 @@ export default function AiSettings({ open, config, onClose, onSave }: AiSettings
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
   const [apiKey, setApiKey] = useState(config.apiKey);
   const [model, setModel] = useState(config.model);
+  const [disableThinking, setDisableThinking] = useState(config.disableThinking === true);
 
   useEffect(() => {
     if (open) {
@@ -20,6 +21,7 @@ export default function AiSettings({ open, config, onClose, onSave }: AiSettings
       setBaseUrl(config.baseUrl);
       setApiKey(config.apiKey);
       setModel(config.model);
+      setDisableThinking(config.disableThinking === true);
     }
   }, [open, config]);
 
@@ -116,6 +118,22 @@ export default function AiSettings({ open, config, onClose, onSave }: AiSettings
               autoComplete="off"
             />
           </label>
+          {isAnthropic ? (
+            <label className="field">
+              <span>深度思考</span>
+              <span className="ai-check-row">
+                <input
+                  type="checkbox"
+                  checked={disableThinking}
+                  onChange={(e) => setDisableThinking(e.target.checked)}
+                />
+                <span>关闭深度思考（请求中附带 thinking: {'{"type":"disabled"}'}）</span>
+              </span>
+              <small>
+                适合推理模型把输出额度全部花在 thinking 上导致没有正式回答的情况。若网关不支持该字段会自动回退；不勾选时，遇到仅返回 thinking 且 max_tokens 耗尽也会自动提高额度重试。
+              </small>
+            </label>
+          ) : null}
         </div>
 
         <div className="modal-foot modal-foot-actions">
@@ -135,7 +153,7 @@ export default function AiSettings({ open, config, onClose, onSave }: AiSettings
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => onSave({ protocol, baseUrl: baseUrl.trim(), apiKey: apiKey.trim(), model: model.trim() })}
+            onClick={() => onSave({ protocol, baseUrl: baseUrl.trim(), apiKey: apiKey.trim(), model: model.trim(), disableThinking })}
           >
             保存
           </button>
